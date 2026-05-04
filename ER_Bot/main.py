@@ -1,6 +1,8 @@
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 from selenium import webdriver
+import selenium.webdriver.edge.webdriver 
+from selenium.webdriver.edge.service import Service as EdgeService
 from selenium.webdriver.edge.options import Options as EdgeOptions
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -15,7 +17,6 @@ WB1_URL = "https://docs.google.com/spreadsheets/d/1ZTKneEIacVzHsgGfyD8pCdo8IEQCI
 WB2_URL = "https://docs.google.com/spreadsheets/d/1xEdhn2d7ju1BzdQaYwvNfEKX1kZ2Da-TJZaMWZIAe-I/edit"
 WB3_URL = "https://docs.google.com/spreadsheets/d/10YHYalx_aXfjy6oaspiviXe1cf8xwOX1EHQ6V9FAOik/edit"
 
-SEARCH_PAGE_URL = "https://medixhms.com/Live/MedixV2/#/MedixV2/billing/patient/list"
 BASE_URL = "https://medixhms.com/Live/MedixV2/" 
 MEDIX_LEGACY_URL = "https://medixhms.com/LIVE/MedixHMS/"
 
@@ -24,6 +25,9 @@ PHIC_MAP = {
     "OFW": "OWWA", "SENIOR CITIZEN": "SC", "POINT OF SERVICE": "POS",
     "INDIGENT": "IND", "INDIVIDUALLY PAYING": "IPP", "PWD": "IPP"
 }
+
+MONTHS = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", 
+          "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"]
 
 def connect_to_sheets():
     scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
@@ -35,44 +39,34 @@ def connect_to_sheets():
     s3 = client.open_by_url(WB3_URL).worksheet(month)
     return s1, s2, s3, month
 
-def search_and_open(driver, h_id, t_id):
-    try:
-        driver.get(SEARCH_PAGE_URL)
-        wait = WebDriverWait(driver, 10)
-        p_box = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "input[formcontrolname='patientNo']")))
-        t_box = driver.find_element(By.CSS_SELECTOR, "input[formcontrolname='transactionNo']")
-        driver.execute_script("arguments[0].value = '';", p_box)
-        driver.execute_script("arguments[0].value = '';", t_box)
-        p_box.send_keys(str(h_id))
-        t_box.send_keys(str(t_id))
-        search_btn = driver.find_element(By.XPATH, "//button[contains(., 'SEARCH')]")
-        driver.execute_script("arguments[0].click();", search_btn)
-        time.sleep(1.5)
-        res = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "td.patient-name")))
-        driver.execute_script("arguments[0].click();", res)
-        wait.until(EC.presence_of_element_located((By.CLASS_NAME, "fullName")))
-        return True
-    except: return False
-
 def get_phic_and_posted(driver):
+    """Checks Tab 3 status and retrieves PIN/Category."""
     try:
         tabs = driver.find_elements(By.CLASS_NAME, "p-tabview-title")
         app_tab = [t for t in tabs if "APPLICATION ENTRY" in t.get_attribute("innerText").upper()][0]
         proc_tab = [t for t in tabs if "PROCESSING" in t.get_attribute("innerText").upper()][0]
+        
+        # Check if posted (Processing tab enabled)
         is_posted = "p-disabled" not in proc_tab.find_element(By.XPATH, "./ancestor::li").get_attribute("class")
+        
         driver.execute_script("arguments[0].click();", app_tab)
         cat_t, pin_v, dep_t = "", "", ""
-        for _ in range(5):
-            cat_t = driver.find_element(By.CSS_SELECTOR, "#drpMemberCategory .p-dropdown-label").get_attribute("innerText").strip().upper()
-            dep_t = driver.find_element(By.CSS_SELECTOR, "#ddDependentType .p-dropdown-label").get_attribute("innerText").strip().upper()
-            pin_v = re.sub(r'\D', '', driver.find_element(By.CSS_SELECTOR, "#txtMemberPIN input").get_attribute("value"))
-            if cat_t and "SELECT" not in cat_t: break
+        for _ in range(6):
+            try:
+                cat_t = driver.find_element(By.CSS_SELECTOR, "#drpMemberCategory .p-dropdown-label").get_attribute("innerText").strip().upper()
+                dep_t = driver.find_element(By.CSS_SELECTOR, "#ddDependentType .p-dropdown-label").get_attribute("innerText").strip().upper()
+                pin_v = re.sub(r'\D', '', driver.find_element(By.CSS_SELECTOR, "#txtMemberPIN input").get_attribute("value"))
+                if cat_t and "SELECT" not in cat_t: break
+            except: pass
             time.sleep(0.3)
+        
         driver.execute_script("arguments[0].click();", [t for t in tabs if "BILLING" in t.get_attribute("innerText").upper()][0])
-        if not is_posted or "SELECT" in cat_t: return is_posted, "BILL ONLY", pin_v
+        if not is_posted or "SELECT" in cat_t or not cat_t: return is_posted, "BILL ONLY", pin_v
+        
         has_cps = any(x in dep_t for x in ["CHILD", "PARENT", "SPOUSE"])
         base = PHIC_MAP.get(cat_t, "BILL ONLY")
-        return is_posted, f"{base}{'-D' if has_cps else '-M'}", pin_v
+        final_cat = f"{base}{'-D' if has_cps else '-M'}" if base != "BILL ONLY" else "BILL ONLY"
+        return is_posted, final_cat, pin_v
     except: return False, "BILL ONLY", ""
 
 def get_billing_requirements(driver):
@@ -82,6 +76,7 @@ def get_billing_requirements(driver):
         for s in sections:
             header = s.find_element(By.CLASS_NAME, "text-xl").get_attribute("innerText").upper()
             if "XRAY" in header or "LABORATORY" in header:
+                driver.execute_script("arguments[0].scrollIntoView();", s)
                 toggler = s.find_element(By.CLASS_NAME, "p-fieldset-toggler")
                 if "pi-plus" in toggler.get_attribute("class"):
                     driver.execute_script("arguments[0].click();", toggler)
@@ -90,15 +85,24 @@ def get_billing_requirements(driver):
                 for r in rows:
                     txt = r.get_attribute("innerText").strip().upper()
                     if "XRAY" in header: reqs.append({"item": txt, "area": "RADIOLOGY"})
-                    elif any(x in txt for x in ["ECG", "ABG"]): reqs.append({"item": txt, "area": "DIAGNOSTIC"})
+                    elif any(x in txt for x in ["ECG", "ABG", "ELECTROCARDIOGRAPHY", "ARTERIAL BLOOD GAS"]):
+                        reqs.append({"item": txt, "area": "DIAGNOSTIC"})
     except: pass
     return reqs
 
-def get_true_last_row_wb2(tab):
-    col_a = tab.col_values(1)
-    for i in range(len(col_a)-1, -1, -1):
-        if col_a[i].strip(): return i + 1
-    return 1
+def get_billing_amount(driver):
+    try:
+        row = driver.find_element(By.XPATH, "//tr[td[contains(text(), 'GRAND TOTAL')]]")
+        return row.find_element(By.CLASS_NAME, "text-1xl").get_attribute("innerText").strip().replace(",", "")
+    except: return "0.00"
+
+def calculate_time_math(dch_str, mode="long"):
+    try:
+        dt = datetime.strptime(dch_str.strip(), "%m/%d/%Y %I:%M %p")
+        mins = random.randint(10, 15) if mode == "long" else random.randint(1, 2)
+        st = (dt - timedelta(minutes=mins)).strftime("%I:%M %p")
+        return st, dt.strftime("%I:%M %p"), f"0:{mins:02d}:00"
+    except: return "", "", ""
 
 def run_bot():
     edge_options = EdgeOptions()
@@ -108,78 +112,85 @@ def run_bot():
     driver = webdriver.Edge(options=edge_options)
     
     driver.get(MEDIX_LEGACY_URL)
-    driver.execute_script(f"window.open('{SEARCH_PAGE_URL}', '_blank');") 
+    driver.execute_script(f"window.open('{BASE_URL}', '_blank');") 
     driver.switch_to.window(driver.window_handles[1])
     
     s1, s2, s3, month = connect_to_sheets()
-    print(f"🚀 Bot V58 Active! Numerical formatting enabled.")
+    print(f"\n🚀 Master Sync V65 Active! Monitoring: {month}")
 
     while True:
         try:
-            # --- WB1 PROCESS ---
-            data1 = s1.get("A1:D3500", pad_values=True)
-            for i in range(len(data1)-1, 0, -1):
-                r = data1[i]
-                if r[2] and r[3] and not r[1]: 
-                    r_idx, h_id, t_id = i + 1, r[2].strip(), r[3].strip()
-                    if search_and_open(driver, h_id, t_id):
-                        name = driver.find_element(By.CLASS_NAME, "fullName").text.strip()
+            # 1. Identify Screen
+            try:
+                web_id_raw = driver.find_element(By.CLASS_NAME, "patientNo").get_attribute("innerText").strip()
+                web_id = web_id_raw.replace("#", "").lstrip("0")
+                web_trans = driver.find_element(By.CLASS_NAME, "transactionNo").get_attribute("innerText").strip()
+            except: web_id = None
+
+            if web_id:
+                # --- WORKBOOK 1 PROCESS ---
+                # A:0, B:1(Name), C:2(ID)
+                data1 = s1.get("A1:C3500", pad_values=True)
+                for i in range(len(data1)-1, 0, -1):
+                    if data1[i][2].strip().lstrip("0") == web_id and not data1[i][1].strip():
+                        r_idx = i + 1
+                        print(f"Syncing WB1: {web_id}")
+                        
+                        full_name = driver.find_element(By.CLASS_NAME, "fullName").text.strip()
                         raw_svc = driver.find_element(By.CLASS_NAME, "typeOfService").text.strip().upper()
                         svc = "PEDIATRICS" if "PEDIA" in raw_svc else ("OBSTETRICS" if "OB" in raw_svc else raw_svc.split("-")[-1].strip())
                         adm = driver.find_element(By.CLASS_NAME, "admissionDateTime").text.strip()
-                        encoder = driver.find_element(By.XPATH, "//p[contains(text(), 'WELCOME')]").text.replace("WELCOME, ", "").split(",")[0].strip()
-                        posted, cat, pin = get_phic_and_posted(driver)
+                        enc = driver.find_element(By.XPATH, "//p[contains(text(), 'WELCOME')]").text.replace("WELCOME, ", "").split(",")[0].strip()
+                        
                         reqs = get_billing_requirements(driver)
+                        posted, cat, pin = get_phic_and_posted(driver)
+                        
                         try: dch = driver.find_element(By.CLASS_NAME, "dischargeDateTime").text.strip()
                         except: dch = ""
 
                         if not dch:
                             if posted: s1.update_cell(r_idx, 2, "PATIENT NOT YET DISCHARGED")
                             else:
-                                # USE USER_ENTERED to preserve numeric ID in Col C
-                                vals = [[name, h_id, t_id, svc, adm, cat, "NOT APPLICABLE", "", "", "", "", encoder]]
+                                vals = [[full_name, int(web_id), web_trans, svc, adm, cat, "NOT APPLICABLE", "", "", "", "", enc]]
                                 s1.update(values=vals, range_name=f"B{r_idx}:M{r_idx}", value_input_option='USER_ENTERED')
                                 s1.update_cell(r_idx, 27, pin)
                         else:
-                            dt = datetime.strptime(dch, "%m/%d/%Y %I:%M %p")
-                            m = random.randint(10, 15)
-                            st = (dt - timedelta(minutes=m)).strftime("%I:%M %p")
+                            st, en, dur = calculate_time_math(dch, "long")
                             cf4 = "NOT APPLICABLE" if cat == "BILL ONLY" else "INC. CF4 EXCLUDING DRUGS & MEDS"
-                            vals = [[name, h_id, t_id, svc, adm, cat, cf4, st, dt.strftime("%I:%M %p"), f"0:{m:02d}:00", dch, encoder]]
+                            vals = [[full_name, int(web_id), web_trans, svc, adm, cat, cf4, st, en, dur, dch, enc]]
                             s1.update(values=vals, range_name=f"B{r_idx}:M{r_idx}", value_input_option='USER_ENTERED')
                             s1.update_cell(r_idx, 27, pin)
-                            if s2 and cat != "BILL ONLY" and reqs:
-                                last = get_true_last_row_wb2(s2)
-                                today = datetime.now().strftime("%m/%d/%Y")
-                                rows_2 = [[name, h_id, "EMERGENCY", dch.split(" ")[0], x['item'], x['area'], encoder, today, "PENDING"] for x in reqs]
-                                s2.update(values=rows_2, range_name=f"A{last+1}:I{last+len(rows_2)}", value_input_option='USER_ENTERED')
-                        print(f"✅ Sync WB1: {name}"); driver.get(SEARCH_PAGE_URL); break
+                            if cat != "BILL ONLY" and reqs:
+                                rows_2nd = [[full_name, int(web_id), "EMERGENCY", dch.split(" ")[0], x['item'], x['area'], enc, datetime.now().strftime("%m/%d/%Y"), "PENDING"] for x in reqs]
+                                s2.append_rows(rows_2nd, value_input_option='USER_ENTERED')
+                        print(f"✅ Sync Successful."); break
 
-            # --- WB3 PROCESS ---
-            data3 = s3.get("A1:D3500", pad_values=True)
-            for i in range(len(data3)-1, 0, -1):
-                r = data3[i]
-                if r[1] and r[2] and not r[3]:
-                    r_idx, h_id, t_id = i + 1, r[1].strip(), r[2].strip()
-                    if search_and_open(driver, h_id, t_id):
-                        name = driver.find_element(By.CLASS_NAME, "fullName").text.strip()
+                # --- WORKBOOK 3 PROCESS ---
+                # A:0, B:1(ID), D:3(Name)
+                data3 = s3.get("A1:D3500", pad_values=True)
+                for i in range(len(data3)-1, 0, -1):
+                    if data3[i][1].strip().lstrip("0") == web_id and not data3[i][3].strip():
+                        r_idx = i + 1
+                        print(f"Syncing WB3: {web_id}")
+                        full_name = driver.find_element(By.CLASS_NAME, "fullName").text.strip()
                         raw_svc = driver.find_element(By.CLASS_NAME, "typeOfService").text.strip().upper()
                         svc = "FAM MED" if "FAMILY AND COMMUNITY MEDICINE" in raw_svc else "BUCAS"
-                        encoder = driver.find_element(By.XPATH, "//p[contains(text(), 'WELCOME')]").text.replace("WELCOME, ", "").split(",")[0].strip()
+                        enc = driver.find_element(By.XPATH, "//p[contains(text(), 'WELCOME')]").text.replace("WELCOME, ", "").split(",")[0].strip()
                         adm_r = driver.find_element(By.CLASS_NAME, "admissionDateTime").text.strip().split(" ")
-                        try: dch_w = driver.find_element(By.CLASS_NAME, "dischargeDateTime").text.strip()
+                        
+                        try: dch_w = driver.find_element(By.CLASS_NAME, "dischargeDateTime").get_attribute("innerText").strip()
                         except: dch_w = ""
                         dch_d, dch_t = (dch_w.split(" ")[0], f"{dch_w.split(' ')[1]} {dch_w.split(' ')[2]}") if dch_w else (datetime.now().strftime("%m/%d/%Y"), datetime.now().strftime("%I:%M %p"))
-                        m = random.randint(1, 2)
-                        st = (datetime.strptime(f"{dch_d} {dch_t}", "%m/%d/%Y %I:%M %p") - timedelta(minutes=m)).strftime("%I:%M %p")
-                        amt = "0.00"
-                        try:
-                            row = driver.find_element(By.XPATH, "//tr[td[contains(text(), 'GRAND TOTAL')]]")
-                            amt = row.find_element(By.CLASS_NAME, "text-1xl").text.strip().replace(",", "") # Strip commas for numeric parse
-                        except: pass
-                        vals3 = [[name, svc, adm_r[0], f"{adm_r[1]} {adm_r[2]}", dch_d, dch_t, st, dch_t, f"0:{m:02d}:00", encoder, amt]]
+                        
+                        st, en, dur = calculate_time_math(f"{dch_d} {dch_t}", "short")
+                        amt = get_billing_amount(driver)
+                        
+                        # D:N Updates
+                        vals3 = [[full_name, svc, adm_r[0], f"{adm_r[1]} {adm_r[2]}", dch_d, dch_t, st, dch_t, dur, enc, amt]]
+                        # Fill ID and Trans automatically
+                        s3.update(values=[[int(web_id), web_trans]], range_name=f"B{r_idx}:C{r_idx}", value_input_option='USER_ENTERED')
                         s3.update(values=vals3, range_name=f"D{r_idx}:N{r_idx}", value_input_option='USER_ENTERED')
-                        print(f"✅ Sync WB3: {name}"); driver.get(SEARCH_PAGE_URL); break
+                        print(f"✅ Sync Successful."); break
 
             time.sleep(1)
         except Exception as e:
