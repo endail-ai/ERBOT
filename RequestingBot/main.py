@@ -18,22 +18,17 @@ BASE_URL = "https://medixhms.com/Live/MedixV2/"
 MEDIX_LEGACY_URL = "https://medixhms.com/LIVE/MedixHMS/"
 
 def connect_to_masterlist():
-    scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
-    creds = ServiceAccountCredentials.from_json_keyfile_name("credentials.json", scope)
-    client = gspread.authorize(creds)
-    wb = client.open_by_url(SHEET_URL)
-    return wb.worksheet("masterlist")
+    try:
+        scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+        creds = ServiceAccountCredentials.from_json_keyfile_name("credentials.json", scope)
+        client = gspread.authorize(creds)
+        wb = client.open_by_url(SHEET_URL)
+        return wb.worksheet("masterlist")
+    except Exception as e:
+        print(f"Connection Error: {e}")
+        return None
 
-def find_last_data_row_accurate(sheet):
-    """Accurately finds the last row containing text in Column A."""
-    # We fetch the first column. This is fast in standalone workbooks.
-    col_a = sheet.col_values(1)
-    for i in range(len(col_a) - 1, -1, -1):
-        if col_a[i].strip():
-            return i + 1
-    return 1
-
-# ... [Keep get_billing_requirements_robust and is_bill_only_case functions same as V2.4] ...
+# ... [get_billing_requirements_robust and is_bill_only_case remain same] ...
 
 def get_billing_requirements_robust(driver):
     requirements = []
@@ -48,17 +43,16 @@ def get_billing_requirements_robust(driver):
                 toggler = section.find_element(By.CLASS_NAME, "p-fieldset-toggler")
                 if "pi-plus" in toggler.get_attribute("class"):
                     driver.execute_script("arguments[0].click();", toggler)
-                    time.sleep(0.5)
+                    time.sleep(0.6)
                 rows = section.find_elements(By.CSS_SELECTOR, "tbody tr")
                 for r in rows:
                     try:
                         cells = r.find_elements(By.TAG_NAME, "td")
                         if len(cells) < 5: continue
                         item_desc = cells[1].get_attribute("innerText").strip().upper()
-                        credit_note_val = cells[4].get_attribute("innerText").strip().replace(",", "")
-                        if float(credit_note_val) > 0: continue
-                        if "XRAY" in header:
-                            requirements.append({"item": item_desc, "area": "RADIOLOGY"})
+                        cn_val = cells[4].get_attribute("innerText").strip().replace(",", "")
+                        if float(cn_val) > 0: continue
+                        if "XRAY" in header: requirements.append({"item": item_desc, "area": "RADIOLOGY"})
                         elif "LABORATORY" in header:
                             if any(x in item_desc for x in ["ECG", "ABG", "ELECTROCARDIOGRAPHY", "ARTERIAL BLOOD GAS"]):
                                 requirements.append({"item": item_desc, "area": "DIAGNOSTIC"})
@@ -85,9 +79,17 @@ def is_bill_only_case(driver):
         return "SELECT" in cat_text or not cat_text
     except: return True
 
+def find_last_data_row_accurate(sheet):
+    """Finds the true bottom of the data based on Column A text."""
+    col_a = sheet.col_values(1)
+    for i in range(len(col_a) - 1, -1, -1):
+        if col_a[i].strip(): return i + 1
+    return 1
+
 def run_bot():
     edge_options = EdgeOptions()
     edge_options.add_argument('--ignore-certificate-errors')
+    edge_options.add_argument('--ignore-ssl-errors')
     edge_options.add_experimental_option('excludeSwitches', ['enable-logging'])
     edge_options.add_experimental_option("detach", True)
     driver = webdriver.Edge(options=edge_options)
@@ -100,20 +102,35 @@ def run_bot():
     WebDriverWait(driver, 600).until(EC.presence_of_element_located((By.CLASS_NAME, "patientNo")))
     
     sheet = connect_to_masterlist()
+    last_refresh = time.time()
 
     while True:
         try:
-            # Fetch last 100 rows to keep it fast
-            total_rows = sheet.row_count
-            scan_start = max(1, total_rows - 100)
-            data_window = sheet.get(f"A{scan_start}:B{total_rows}", pad_values=True)
+            if time.time() - last_refresh > 900:
+                sheet = connect_to_masterlist()
+                last_refresh = time.time()
+
+            # --- V2.7 SMART SCAN LOGIC ---
+            # 1. Fetch only Column B (IDs) to find where the current work is
+            # This is much faster than fetching all columns
+            ids_full = sheet.col_values(2)
             
-            # Find the true data bottom locally to avoid the gap
-            last_occupied_row = scan_start
-            for i in range(len(data_window)-1, -1, -1):
-                if data_window[i][0].strip():
-                    last_occupied_row = scan_start + i
+            # 2. Find the last row that actually has a Hospital ID typed in it
+            true_last_id_row = 1
+            for i in range(len(ids_full)-1, -1, -1):
+                if ids_full[i].strip():
+                    true_last_id_row = i + 1
                     break
+            
+            # 3. Create a 1,000 row window AROUND that last ID
+            # This ensures we see new entries AND recent entries, ignoring the empty bottom
+            scan_start = max(1, true_last_id_row - 950)
+            scan_end = true_last_id_row + 50
+            
+            data_window = sheet.get(f"A{scan_start}:B{scan_end}", pad_values=True)
+            
+            # Heartbeat
+            print(f"Scanning rows {scan_start} to {scan_end}... (Active Front: {true_last_id_row})", end="\r")
 
             for i in range(len(data_window)):
                 row_num = scan_start + i
@@ -126,8 +143,6 @@ def run_bot():
                         web_id_clean = web_id_raw.replace("#", "").lstrip("0")
                         
                         if web_id_clean == id_val.lstrip("0"):
-                            print(f"Syncing {web_id_clean}...")
-                            
                             if is_bill_only_case(driver):
                                 sheet.update_cell(row_num, 1, "BILL ONLY - SKIPPED")
                                 continue
@@ -146,36 +161,25 @@ def run_bot():
 
                             today_str = datetime.now().strftime("%m/%d/%Y")
                             
-                            # --- IMPROVED WRITING LOGIC ---
-                            # If row_num is at the end of the sheet, write all as one block
-                            if row_num >= last_occupied_row:
-                                all_rows_to_write = []
-                                for item in bill_items:
-                                    all_rows_to_write.append([full_name, int(id_val), "EMERGENCY", reg_date, item['item'], item['area'], encoder, today_str, "PENDING"])
-                                
-                                # Write everything starting from row_num
-                                sheet.update(values=all_rows_to_write, 
-                                             range_name=f"A{row_num}:I{row_num + len(all_rows_to_write) - 1}", 
-                                             value_input_option='USER_ENTERED')
+                            # Sequential block write
+                            rows_to_write = [[full_name, int(id_val), "EMERGENCY", reg_date, item['item'], item['area'], encoder, today_str, "PENDING"] for item in bill_items]
                             
-                            # If row_num is a "hole" in the middle, fill it and append extras at the absolute bottom
+                            # Check if we are at the data front
+                            if row_num >= true_last_id_row - 1:
+                                sheet.update(values=rows_to_write, range_name=f"A{row_num}:I{row_num + len(rows_to_write) - 1}", value_input_option='USER_ENTERED')
                             else:
-                                first = bill_items[0]
-                                row1 = [full_name, int(id_val), "EMERGENCY", reg_date, first['item'], first['area'], encoder, today_str, "PENDING"]
-                                sheet.update(values=[row1], range_name=f"A{row_num}:I{row_num}", value_input_option='USER_ENTERED')
+                                # Hole filling logic
+                                sheet.update(values=[rows_to_write[0]], range_name=f"A{row_num}:I{row_num}", value_input_option='USER_ENTERED')
+                                if len(rows_to_write) > 1:
+                                    bottom = find_last_data_row_accurate(sheet)
+                                    sheet.update(values=rows_to_write[1:], range_name=f"A{bottom+1}:I{bottom + len(rows_to_write) - 1}", value_input_option='USER_ENTERED')
 
-                                if len(bill_items) > 1:
-                                    extra_rows = [[full_name, int(id_val), "EMERGENCY", reg_date, x['item'], x['area'], encoder, today_str, "PENDING"] for x in bill_items[1:]]
-                                    # Refresh bottom once
-                                    true_bottom = find_last_data_row_accurate(sheet)
-                                    sheet.update(values=extra_rows, range_name=f"A{true_bottom+1}:I{true_bottom + len(extra_rows)}", value_input_option='USER_ENTERED')
-
-                            print(f"✅ Success: {full_name}")
-                    except Exception as e: pass
+                            print(f"\n✅ Synced: {full_name}")
+                    except: pass
             
-            time.sleep(2)
+            time.sleep(3)
         except Exception as e:
-            if "Token" in str(e): sheet = connect_to_masterlist()
+            if "Token" in str(e): sheet = connect_to_sheets()
             time.sleep(5)
 
 if __name__ == "__main__":
